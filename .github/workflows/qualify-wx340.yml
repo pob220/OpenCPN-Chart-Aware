@@ -1,0 +1,60 @@
+name: Test chart-aware x64 installer
+on:
+  push:
+    branches: [preview/qualification-wx340-20261226]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'pob220/OpenCPN-Chart-Aware'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 14
+    # The repository token needs push-level release access to read a draft.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qualification
+          persist-credentials: false
+      - name: Fetch the candidate and verify its SHA-256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/pob220/OpenCPN-Chart-Aware/releases/assets/943448607" -o setup.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch the installer' }
+          $digest = (Get-FileHash setup.exe -Algorithm SHA256).Hash
+          Write-Host "Installer SHA256 $digest"
+          if ($digest -ne '445d4467a479c932ca9ad286be442898ad1495b9cd1622b0f480d9e2b0de0dd9') { throw 'Installer checksum mismatch' }
+      - name: Check per-user installation, program files and Start menu
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\OpenCPN Chart-Aware Preview"
+          if (Test-Path $dir) { throw 'Expected a fresh user profile' }
+          $proc = Start-Process .\setup.exe -ArgumentList '/S' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "Setup returned $($proc.ExitCode)" }
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OpenCPN Chart-Aware Preview\OpenCPN Chart-Aware Preview.lnk"
+          if (!(Test-Path $link)) { throw 'No Start menu shortcut' }
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+          if ($shortcut.TargetPath -ne "$dir\opencpn.exe" -or $shortcut.Arguments -ne '-p') { throw 'Wrong shortcut' }
+          python qualification/verify_files.py
+      - name: Check routes, depth thresholds, land and missing coverage
+        working-directory: qualification
+        run: python -u check.py
+      - name: Verify uninstall and reinstall preserve user data
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\OpenCPN Chart-Aware Preview"
+          $data = @("$dir\opencpn.ini","$dir\navobj.db","$dir\charts\US5OLMCB.000")
+          $before = (Get-FileHash -Path $data).Hash -join ' '
+          Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait
+          if ((Test-Path "$dir\opencpn.exe") -or (Test-Path "$dir\plugins\weather_routing_pi.dll")) { throw 'Uninstall left binaries' }
+          if (((Get-FileHash -Path $data).Hash -join ' ') -ne $before) { throw 'Uninstall changed user data' }
+          $proc = Start-Process .\setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw 'Reinstall failed' }
+          if (((Get-FileHash -Path $data).Hash -join ' ') -ne $before) { throw 'Reinstall changed user data' }
+          python qualification/verify_files.py
